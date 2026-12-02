@@ -3250,6 +3250,9 @@
   let ytCurrentObservedCue = null;
   let ytObservedDropped = 0;
   let ytVideoTitle = '';
+  let ytVideoChannel = '';
+  let ytVideoDurationSec = 0;
+  let ytSourceLanguage = 'auto';
   let ytCurrentVideoId = '';
   let ytDualActive = true;
   let ytSidebarOpen = false;
@@ -3271,12 +3274,18 @@
   const ytLiveCaptionCache = new Map();
   const ytLiveCaptionInFlight = new Set();
 
-  // One automatic request at a time; failures belong to this video/configuration session.
+  // Slow-start bounded concurrency (1 until first success / during backoff, up to 2 once healthy).
   let ytTranslationSession = 0;
   let ytFailureCount = 0;
   let ytRetryAt = 0;
   let ytTranslationStopped = false;
   let ytTranslationBusy = false;
+  let ytActiveBatchCount = 0;
+  let ytSessionWarmedUp = false;
+  let ytFullPrefetchActive = false;
+  let ytPendingExportAction = null;
+  let ytExportMode = 'bilingual';
+  let ytCaptionDownloadFailed = false;
   let ytErrorEl = null;
   let ytNeedsRefresh = false;
 
@@ -3288,11 +3297,17 @@
     ytFailureCount = 0;
     ytRetryAt = 0;
     ytTranslationStopped = false;
+    ytCaptionDownloadFailed = false;
     ytNeedsRefresh = false;
     ytTranslationBusy = false;
+    ytActiveBatchCount = 0;
+    ytSessionWarmedUp = false;
+    ytFullPrefetchActive = false;
+    ytPendingExportAction = null;
     ytErrorEl?.remove();
     ytErrorEl = null;
     ytLastRenderedSig = '';
+    if (typeof updateYoutubePrefetchUI === 'function') updateYoutubePrefetchUI();
   }
 
   function invalidateYoutubeTranslations() {
@@ -3314,6 +3329,11 @@
     ytTimelineCurrentCueId = null;
     ytCues = [];
     ytVideoTitle = '';
+    ytVideoChannel = '';
+    ytVideoDurationSec = 0;
+    ytSourceLanguage = 'auto';
+    ytFullPrefetchActive = false;
+    ytPendingExportAction = null;
     ytCaptionSource = 'none';
     ytObservedCues = [];
     ytCurrentObservedCue = null;
@@ -3322,6 +3342,7 @@
     ytLiveCaptionCache.clear();
     if (ytOverlayEl) ytOverlayEl.innerHTML = '';
     renderYoutubeTimelineList(true);
+    if (typeof updateYoutubePrefetchUI === 'function') updateYoutubePrefetchUI();
   }
 
   function syncYoutubeVideoSession() {
@@ -3363,7 +3384,22 @@
   function youtubeCoverageText() {
     const cues = getYoutubeTimelineCues();
     const translated = cues.filter(cue => cue.translation).length;
-    if (ytCues.length) return `${ytCaptionSource === 'audio' ? '已听译音频片段' : '已加载字幕轨道'}：${cues.length} 条，已有译文 ${translated} 条`;
+    if (ytCues.length) {
+      const prefix = ytCaptionSource === 'audio' ? '已听译音频片段' : '已加载字幕轨道';
+      const base = `${prefix}：${cues.length} 条，已有译文 ${translated} 条`;
+      if (ytCaptionSource === 'track' && cues.length > 0) {
+        if (translated >= cues.length) return `${base}（全片已译完）`;
+        const video = document.querySelector?.('video');
+        const helper = globalThis.QingJianYoutubeTranscript;
+        if (helper && typeof helper.computeYoutubeBufferedUntil === 'function') {
+          const info = helper.computeYoutubeBufferedUntil(ytCues, video?.currentTime || 0);
+          if (info.bufferedUntilSec !== null && info.aheadSeconds >= 10) {
+            return `${base} · 前方已缓冲至 ${helper.formatTimestamp(info.bufferedUntilSec)}`;
+          }
+        }
+      }
+      return base;
+    }
     return `仅包含已观察到的字幕片段：${cues.length} 条，已有译文 ${translated} 条；时间为观察区间，不是完整视频字幕${ytObservedDropped ? `；已移除最早 ${ytObservedDropped} 条记录` : ''}`;
   }
 
@@ -3382,8 +3418,19 @@
     mountYoutubePlayerUI();
   }
 
+  function maxYoutubeParallelBatches() {
+    if (!ytSessionWarmedUp || ytFailureCount > 0) return 1;
+    return Math.min(2, Math.max(1, Number(settings.maxConcurrency) || 2));
+  }
+
   function canRequestYoutubeTranslation() {
-    return ytDualActive && !ytTranslationStopped && !ytTranslationBusy && Date.now() >= ytRetryAt;
+    return (
+      ytDualActive &&
+      !ytTranslationStopped &&
+      Date.now() >= ytRetryAt &&
+      ytActiveBatchCount < maxYoutubeParallelBatches() &&
+      ytLiveCaptionInFlight.size === 0
+    );
   }
 
   function recordYoutubeTranslationFailure(error) {
@@ -3394,6 +3441,10 @@
     const permanent = /\b(?:400|401|402|403|404|422)\b|未配置|不支持|invalid.*(?:key|model)|unauthorized|permission.denied/i.test(message);
     ytTranslationStopped = ytNeedsRefresh || error?.retryable === false || permanent || ytFailureCount >= 3;
     ytRetryAt = Date.now() + 1000 * (2 ** (ytFailureCount - 1));
+    if (ytTranslationStopped) {
+      ytFullPrefetchActive = false;
+      ytPendingExportAction = null;
+    }
     if (!ytErrorEl || ytErrorEl.isConnected === false) {
       ytErrorEl = document.createElement('div');
       ytErrorEl.className = 'ig-yt-translation-error notranslate';
@@ -3409,11 +3460,13 @@
       else resetYoutubeTranslationSession();
     });
     ytErrorEl.appendChild(retry);
+    if (typeof updateYoutubePrefetchUI === 'function') updateYoutubePrefetchUI();
   }
 
   function clearYoutubeTranslationFailure() {
     ytNeedsRefresh = false;
     ytTranslationStopped = false;
+    ytCaptionDownloadFailed = false;
     ytLastRenderedSig = '';
     ytFailureCount = 0;
     ytRetryAt = 0;
@@ -3490,15 +3543,22 @@
       syncYoutubeVideoSession();
 
       if (event.data.type === 'YT_CUES_LOADED') {
-        const { cues, videoTitle, videoId } = event.data.payload || {};
+        const { cues, videoTitle, videoId, channelName, durationSeconds, languageCode } = event.data.payload || {};
         const currentVid = getCurrentYoutubeVideoId();
         if (videoId && currentVid && videoId !== currentVid) {
           return;
         }
         if (Array.isArray(cues) && cues.length > 0) {
+          if (ytCaptionDownloadFailed) {
+            clearYoutubeTranslationFailure();
+          }
           subtitleRequests.cancel();
           ytTranslationSession++;
           ytTranslationBusy = false;
+          ytActiveBatchCount = 0;
+          ytSessionWarmedUp = false;
+          ytFullPrefetchActive = false;
+          ytPendingExportAction = null;
           ytLiveCaptionInFlight.clear();
           ytCues = cues
             .filter((c) => c && Number.isFinite(Number(c.start)) && Number.isFinite(Number(c.end)))
@@ -3511,17 +3571,22 @@
             }));
           ytCaptionSource = 'track';
           ytVideoTitle = videoTitle || document.title;
+          ytVideoChannel = String(channelName || '').trim() || readYoutubeChannelFromDom();
+          ytVideoDurationSec = Number(durationSeconds) || 0;
+          ytSourceLanguage = String(languageCode || 'auto').trim() || 'auto';
           ytInFlightBatchIds.clear();
           ytLastRenderedSig = '';
           mountYoutubePlayerUI();
           renderYoutubeTimelineList();
-          // Immediately prefetch around current playback time (plus start of video)
+          updateYoutubePrefetchUI();
+          // Immediately prefetch around current playback time (plus expanded window if paused)
           const video = document.querySelector('video');
           const curTime = video ? video.currentTime : 0;
-          prefetchYoutubeCuesAround(curTime);
+          prefetchYoutubeCuesAround(curTime, Boolean(video?.paused));
         }
       } else if (event.data.type === 'YT_CAPTION_DOWNLOAD_FAILED') {
         if (event.data.payload?.videoId !== getCurrentYoutubeVideoId() || ytCaptionSource === 'track') return;
+        ytCaptionDownloadFailed = true;
         mountYoutubePlayerUI();
         recordYoutubeTranslationFailure({ error: event.data.payload.error, retryable: false });
         const button = ytErrorEl?.querySelector('button');
@@ -3586,20 +3651,21 @@
       ytDualActive && (ytCues.length > 0 || hasOverlayContent)
     );
 
-    // Bind seeked / play events on the video element for instant prefetching
+    // Bind seeked / play / pause events on the video element for instant tiered prefetching
     const video = player.querySelector('video');
     if (video && video !== ytBoundVideoEl) {
       ytBoundVideoEl = video;
       const triggerImmediatePrefetch = () => {
         ytLastRenderedSig = '';
         if (ytCues.length > 0) {
-          prefetchYoutubeCuesAround(video.currentTime || 0);
+          prefetchYoutubeCuesAround(video.currentTime || 0, Boolean(video.paused));
         } else {
           requestYoutubeTracksFromBridge();
         }
       };
       video.addEventListener('seeked', () => { ytCurrentObservedCue = null; triggerImmediatePrefetch(); });
       video.addEventListener('playing', triggerImmediatePrefetch);
+      video.addEventListener('pause', triggerImmediatePrefetch);
     }
 
     // 1. Dual Subtitle Overlay inside Player
@@ -3674,6 +3740,7 @@
   function ensureYoutubeTimelineSidebar() {
     if (ytSidebarEl && document.body.contains(ytSidebarEl)) {
       ytSidebarEl.style.display = 'flex';
+      updateYoutubePrefetchUI();
       return;
     }
 
@@ -3682,19 +3749,44 @@
     ytSidebarEl.className = 'ig-yt-timeline-panel';
     ytSidebarEl.innerHTML = `
       <div class="ig-yt-timeline-header">
-        <div class="ig-yt-timeline-title">✦ 双语字幕时间轴</div>
+        <div class="ig-yt-timeline-title">✦ 双语字幕</div>
         <div class="ig-yt-timeline-actions">
-          <button class="ig-yt-mini-btn" data-act="audio-listen" title="实验性音频切片听译：每 7 秒一片，另需模型响应时间；需要支持音频的 Gemini 原生模型">🎙️ 切片听译</button>
-          <button class="ig-yt-mini-btn" data-act="export-srt" title="导出双语字幕（支持 Mac 直接打开的 .txt、一键复制或播放器 .srt）">导出字幕</button>
+          <button class="ig-yt-mini-btn" data-act="prefetch-all" title="在后台提前翻译整条视频的全部字幕（可随时停止）">⚡ 预译全片</button>
+          <button class="ig-yt-mini-btn" data-act="audio-listen" title="实验性音频切片听译：每 7 秒一片，另需模型响应时间；需要支持音频的 Gemini 原生模型">🎙️ 听译</button>
+          <button class="ig-yt-mini-btn" data-act="export-srt" title="导出知识库 Markdown 整篇文稿或双语 .txt / .srt 字幕">导出文稿</button>
           <button class="ig-yt-mini-btn" data-act="close" title="关闭时间轴">✕</button>
         </div>
       </div>
       <div class="ig-yt-export-bar" data-yt-export-bar="1" hidden>
-        <button class="ig-yt-export-opt" data-export-fmt="txt" title="Mac 双击直接用文本编辑打开，无安全拦截弹窗">📄 导出 .txt (直接打开)</button>
-        <button class="ig-yt-export-opt" data-export-fmt="copy" title="复制当前已记录的原文及译文到剪贴板">📋 复制已记录字幕</button>
-        <button class="ig-yt-export-opt" data-export-fmt="srt" title="下载标准 .srt 字幕文件（供 IINA / VLC / 剪映 导入）">🎬 导出 .srt</button>
+        <div class="ig-yt-export-modes" role="group" aria-label="Markdown 文稿模式">
+          <button type="button" class="ig-yt-mode-pill is-active" data-export-mode="bilingual">双语对照</button>
+          <button type="button" class="ig-yt-mode-pill" data-export-mode="translation">仅中文译文</button>
+          <button type="button" class="ig-yt-mode-pill" data-export-mode="original">仅原文</button>
+        </div>
+        <div class="ig-yt-export-row">
+          <button type="button" class="ig-yt-export-opt is-primary" data-export-fmt="md" title="导出带 YAML 元数据、自然分段和可点击时间戳的知识库 Markdown 文稿">📝 导出文稿 (.md)</button>
+          <button type="button" class="ig-yt-export-opt" data-export-fmt="copy-md" title="复制 Markdown 知识库文稿到剪贴板">📋 复制 Markdown</button>
+        </div>
+        <div class="ig-yt-export-prompt" data-yt-export-prompt="1" hidden>
+          <div class="ig-yt-export-prompt-text" data-yt-export-prompt-text="1"></div>
+          <div class="ig-yt-export-prompt-actions">
+            <button type="button" class="ig-yt-export-opt is-primary" data-export-prompt-act="complete">⚡ 补译剩余并导出</button>
+            <button type="button" class="ig-yt-export-opt" data-export-prompt-act="now">立即导出当前</button>
+            <button type="button" class="ig-yt-export-opt" data-export-prompt-act="cancel">取消</button>
+          </div>
+        </div>
+        <div class="ig-yt-export-row is-secondary">
+          <button type="button" class="ig-yt-export-opt" data-export-fmt="txt" title="Mac 双击直接用文本编辑打开，无安全拦截弹窗">📄 .txt</button>
+          <button type="button" class="ig-yt-export-opt" data-export-fmt="srt" title="下载标准 .srt 字幕文件（供 IINA / VLC / 剪映 导入）">🎬 .srt</button>
+          <button type="button" class="ig-yt-export-opt" data-export-fmt="copy" title="复制当前已记录的逐句原文及译文到剪贴板">📋 纯文本</button>
+        </div>
       </div>
-      <div data-yt-coverage="1" style="padding:8px 14px;color:#94a3b8;font-size:12px"></div>
+      <div class="ig-yt-coverage-wrap">
+        <div data-yt-coverage="1" class="ig-yt-coverage-text"></div>
+        <div class="ig-yt-progress-track" data-yt-progress-track="1" hidden>
+          <div class="ig-yt-progress-fill" data-yt-progress-fill="1"></div>
+        </div>
+      </div>
       <div class="ig-yt-timeline-search">
         <input type="text" placeholder="搜索原文字幕或译文关键词…" data-yt-search="1" />
         <button class="ig-yt-mini-btn" data-act="follow-current" title="清除搜索并恢复跟随当前字幕">跟随播放中</button>
@@ -3709,17 +3801,66 @@
       disposeYoutubeTimeline();
     });
 
+    ytSidebarEl.querySelector('[data-act="prefetch-all"]')?.addEventListener('click', () => {
+      toggleYoutubeFullPrefetch();
+    });
+
     const exportBar = ytSidebarEl.querySelector('[data-yt-export-bar]');
     ytSidebarEl.querySelector('[data-act="export-srt"]')?.addEventListener('click', () => {
       if (exportBar) {
         exportBar.hidden = !exportBar.hidden;
+        if (!exportBar.hidden) updateYoutubePrefetchUI();
       }
+    });
+
+    ytSidebarEl.querySelectorAll('[data-export-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextMode = btn.getAttribute('data-export-mode') || 'bilingual';
+        ytExportMode = ['bilingual', 'translation', 'original'].includes(nextMode) ? nextMode : 'bilingual';
+        ytSidebarEl.querySelectorAll('[data-export-mode]').forEach((pill) => {
+          pill.classList.toggle('is-active', pill.getAttribute('data-export-mode') === ytExportMode);
+        });
+        if (ytExportMode === 'original') {
+          const promptEl = ytSidebarEl.querySelector('[data-yt-export-prompt]');
+          if (promptEl && !ytPendingExportAction) promptEl.hidden = true;
+        }
+      });
     });
 
     ytSidebarEl.querySelectorAll('[data-export-fmt]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const fmt = btn.getAttribute('data-export-fmt') || 'txt';
-        exportYoutubeBilingualSrt(fmt);
+        if (fmt === 'md' || fmt === 'copy-md') {
+          requestYoutubeMarkdownExport(fmt);
+        } else {
+          exportYoutubeBilingualSrt(fmt);
+        }
+      });
+    });
+
+    ytSidebarEl.querySelectorAll('[data-export-prompt-act]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const act = btn.getAttribute('data-export-prompt-act');
+        const promptEl = ytSidebarEl.querySelector('[data-yt-export-prompt]');
+        const queuedFmt = promptEl?.dataset?.pendingFmt || 'md';
+        const queuedMode = promptEl?.dataset?.pendingMode || ytExportMode;
+        if (act === 'cancel') {
+          ytPendingExportAction = null;
+          if (ytFullPrefetchActive) ytFullPrefetchActive = false;
+          if (promptEl) promptEl.hidden = true;
+          updateYoutubePrefetchUI();
+          return;
+        }
+        if (act === 'now') {
+          ytPendingExportAction = null;
+          if (promptEl) promptEl.hidden = true;
+          exportYoutubeMarkdownDocument(queuedFmt, queuedMode);
+          updateYoutubePrefetchUI();
+          return;
+        }
+        if (act === 'complete') {
+          startYoutubeFullPrefetchAndExport(queuedFmt, queuedMode);
+        }
       });
     });
 
@@ -3737,6 +3878,7 @@
       renderYoutubeTimelineList(false, '');
       ytTimelineWindow?.followCurrent(ytTimelineCurrentCueId);
     });
+    updateYoutubePrefetchUI();
   }
 
   function youtubeTimelineRange(offsets, scrollTop, viewportHeight) {
@@ -3921,6 +4063,7 @@
     ytTimelineWindow.setCues(filtered, ytTimelineFilter !== filterKeyword, Boolean(filterKeyword));
     ytTimelineFilter = filterKeyword;
     if (opening && !filterKeyword && ytTimelineCurrentCueId !== null) ytTimelineWindow.highlight(ytTimelineCurrentCueId);
+    if (typeof updateYoutubePrefetchUI === 'function') updateYoutubePrefetchUI();
   }
 
   function formatSec(sec) {
@@ -3930,8 +4073,41 @@
     return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
   }
 
+  function readYoutubeChannelFromDom() {
+    try {
+      const el =
+        document.querySelector('ytd-video-owner-renderer #channel-name a') ||
+        document.querySelector('#owner #channel-name a') ||
+        document.querySelector('ytd-channel-name a') ||
+        document.querySelector('link[itemprop="name"]');
+      return String(el?.textContent || el?.getAttribute?.('content') || '').trim();
+    } catch {
+      return '';
+    }
+  }
+
+  function getYoutubeCueTranslationCounts() {
+    let total = 0;
+    let translated = 0;
+    for (const cue of ytCues) {
+      if (!cue || !cue.text || !cue.text.trim()) continue;
+      total++;
+      if (cue.translation && String(cue.translation).trim()) translated++;
+    }
+    return { total, translated, remaining: Math.max(0, total - translated) };
+  }
+
+  function scheduleNextYoutubePrefetch() {
+    if (document.hidden || !ytDualActive || ytNavigationPending || ytCues.length === 0) return;
+    const player = document.querySelector('.html5-video-player');
+    if (player?.classList?.contains?.('ad-showing') || player?.classList?.contains?.('ad-interrupting')) return;
+    const video = player ? player.querySelector('video') : document.querySelector('video');
+    prefetchYoutubeCuesAround(video ? video.currentTime : 0, Boolean(video?.paused));
+  }
+
   async function dispatchCueBatchTranslation(batch) {
     if (!batch || batch.length === 0 || !canRequestYoutubeTranslation()) return;
+    if (typeof ytActiveBatchCount === 'number') ytActiveBatchCount++;
     ytTranslationBusy = true;
     const session = ytTranslationSession;
     batch.forEach((c) => ytInFlightBatchIds.add(c.id));
@@ -3939,14 +4115,16 @@
     const requestCues = ytCues;
     const requestVideoId = getCurrentYoutubeVideoId();
     const isCurrent = () => session === ytTranslationSession && requestCues === ytCues && requestVideoId === getCurrentYoutubeVideoId();
-    const firstId = batch[0].id;
-    const lastId = batch[batch.length - 1].id;
+    const firstIdxRaw = ytCues.indexOf(batch[0]);
+    const lastIdxRaw = ytCues.indexOf(batch[batch.length - 1]);
+    const firstIdx = firstIdxRaw >= 0 ? firstIdxRaw : Math.max(0, Number(batch[0].id) || 0);
+    const lastIdx = lastIdxRaw >= 0 ? lastIdxRaw : Math.max(0, Number(batch[batch.length - 1].id) || 0);
     const contextBefore = ytCues
-      .slice(Math.max(0, firstId - 2), firstId)
+      .slice(Math.max(0, firstIdx - 2), firstIdx)
       .map((c) => c.text)
       .join(' ');
     const contextAfter = ytCues
-      .slice(lastId + 1, lastId + 3)
+      .slice(lastIdx + 1, lastIdx + 3)
       .map((c) => c.text)
       .join(' ');
 
@@ -3963,6 +4141,7 @@
 
       if (!isCurrent()) return;
       if (res && res.ok && Array.isArray(res.data?.cues) && res.data.cues.some(c => c.translation)) {
+        if (typeof ytSessionWarmedUp === 'boolean') ytSessionWarmedUp = true;
         clearYoutubeTranslationFailure();
         for (const item of res.data.cues) {
           const target = ytCues.find((c) => Number(c.id) === Number(item.id));
@@ -3977,6 +4156,24 @@
         const coverage = ytSidebarEl?.querySelector('[data-yt-coverage]');
         if (coverage) coverage.textContent = youtubeCoverageText();
         ytLastRenderedSig = ''; // Trigger immediate overlay refresh even if paused
+
+        if (typeof getYoutubeCueTranslationCounts === 'function') {
+          const { remaining } = getYoutubeCueTranslationCounts();
+          if (remaining === 0 && (ytFullPrefetchActive || ytPendingExportAction)) {
+            const pending = ytPendingExportAction;
+            const wasFull = ytFullPrefetchActive;
+            ytFullPrefetchActive = false;
+            ytPendingExportAction = null;
+            if (typeof updateYoutubePrefetchUI === 'function') updateYoutubePrefetchUI();
+            if (pending && typeof exportYoutubeMarkdownDocument === 'function') {
+              exportYoutubeMarkdownDocument(pending.fmt, pending.mode);
+            } else if (wasFull && typeof showPageToast === 'function') {
+              showPageToast('✅ 全片字幕已预译完成，可随时导出整篇文稿', 'success');
+            }
+          } else if (typeof updateYoutubePrefetchUI === 'function') {
+            updateYoutubePrefetchUI();
+          }
+        }
       } else {
         if (!res?.cancelled) recordYoutubeTranslationFailure(res?.error ? res : '模型未返回有效字幕译文，请重试');
       }
@@ -3985,32 +4182,65 @@
     } finally {
       if (isCurrent()) {
         batch.forEach((c) => ytInFlightBatchIds.delete(c.id));
-        ytTranslationBusy = false;
+        if (typeof ytActiveBatchCount === 'number') {
+          ytActiveBatchCount = Math.max(0, ytActiveBatchCount - 1);
+          ytTranslationBusy = ytActiveBatchCount > 0 || (typeof ytLiveCaptionInFlight !== 'undefined' && ytLiveCaptionInFlight.size > 0);
+        } else {
+          ytTranslationBusy = false;
+        }
+        if (typeof updateYoutubePrefetchUI === 'function') updateYoutubePrefetchUI();
+        if (
+          typeof setTimeout === 'function' &&
+          typeof scheduleNextYoutubePrefetch === 'function' &&
+          typeof document !== 'undefined' &&
+          !document.hidden &&
+          canRequestYoutubeTranslation() &&
+          ytCues.length > 0
+        ) {
+          setTimeout(scheduleNextYoutubePrefetch, 0);
+        }
       }
     }
   }
 
   /**
    * Two-tier subtitle prefetching:
-   * 1. Fast-First-Paint Micro-Batch (first 3 untranslated cues right at currentTime) -> ~350ms latency
-   * 2. Lookahead Batch (next 10 cues in [currentTime, currentTime + 75s]) -> pre-cached seamlessly
+   * 1. Urgent micro-batch ([currentTime - 1.5s, currentTime + 15s], up to 4 cues) for instant display
+   * 2. Playing lookahead ([currentTime, currentTime + 180s]) / Paused lookahead (+600s) / Full video prefetch
+   * 3. Slow-start bounded concurrency (1 until first success / during backoff, up to 2 when healthy)
    */
-  function prefetchYoutubeCuesAround(currentTime) {
+  function prefetchYoutubeCuesAround(currentTime, paused = false) {
     if (!canRequestYoutubeTranslation() || ytCues.length === 0) return;
-    const windowEnd = currentTime + 75;
-    const candidates = ytCues.filter(
-      (c) =>
-        c.end >= currentTime - 1.5 &&
-        c.start <= windowEnd &&
-        !c.translation &&
-        !ytInFlightBatchIds.has(c.id)
-    );
+    const helper = globalThis.QingJianYoutubeTranscript;
 
-    if (candidates.length === 0) return;
-
-    // Check if the immediate cue (within next 10s) is untranslated; otherwise prefetch lookahead window
-    const urgent = candidates.filter((c) => c.start <= currentTime + 10).slice(0, 3);
-    dispatchCueBatchTranslation(urgent.length > 0 ? urgent : candidates.slice(0, 10));
+    let dispatched = 0;
+    while (canRequestYoutubeTranslation() && dispatched < 2) {
+      let selected = null;
+      if (helper && typeof helper.selectYoutubePrefetchBatch === 'function') {
+        selected = helper.selectYoutubePrefetchBatch(ytCues, {
+          currentTime,
+          paused,
+          fullPrefetch: ytFullPrefetchActive,
+          inFlightIds: ytInFlightBatchIds
+        });
+      } else {
+        const windowEnd = ytFullPrefetchActive ? Infinity : currentTime + (paused ? 600 : 180);
+        const candidates = ytCues.filter(
+          (c) =>
+            c.end >= currentTime - 1.5 &&
+            c.start <= windowEnd &&
+            !c.translation &&
+            !ytInFlightBatchIds.has(c.id)
+        );
+        if (candidates.length > 0) {
+          const urgent = candidates.filter((c) => c.start <= currentTime + 15).slice(0, 4);
+          selected = { batch: urgent.length > 0 ? urgent : candidates.slice(0, 14) };
+        }
+      }
+      if (!selected || !selected.batch || selected.batch.length === 0) break;
+      dispatchCueBatchTranslation(selected.batch);
+      dispatched++;
+    }
   }
 
   function isMostlyChineseText(str) {
@@ -4020,7 +4250,7 @@
   }
 
   async function translateLiveYoutubeCaptionText(rawText) {
-    if (!canRequestYoutubeTranslation() || !rawText || ytLiveCaptionCache.has(rawText) || ytLiveCaptionInFlight.has(rawText)) return;
+    if (!canRequestYoutubeTranslation() || ytActiveBatchCount > 0 || !rawText || ytLiveCaptionCache.has(rawText) || ytLiveCaptionInFlight.has(rawText)) return;
     if (isMostlyChineseText(rawText) && /^zh/i.test(settings.targetLang || 'zh-CN')) return;
     const session = ytTranslationSession;
     ytTranslationBusy = true;
@@ -4055,7 +4285,7 @@
     } finally {
       if (isCurrent()) {
         ytLiveCaptionInFlight.delete(rawText);
-        ytTranslationBusy = false;
+        ytTranslationBusy = ytActiveBatchCount > 0 || ytLiveCaptionInFlight.size > 0;
       }
     }
   }
@@ -4101,11 +4331,12 @@
           if (player) player.classList.add('ig-yt-dual-active');
           highlightCurrentTimelineCue(activeCue.id);
         }
-        prefetchYoutubeCuesAround(t);
       } else if (ytOverlayEl && ytLastRenderedSig !== '') {
         ytLastRenderedSig = '';
         ytOverlayEl.innerHTML = '';
       }
+      // Keep tiered lookahead (playing +3m, paused +10m, or full-video) active even in silent gaps
+      prefetchYoutubeCuesAround(t, Boolean(video.paused));
     } else if (player) {
       // Fallback: Read live native captions from .ytp-caption-window-container .ytp-caption-segment
       // when YouTube's timedtext endpoint requires a POT token or on live streams
@@ -4193,7 +4424,7 @@
     ytAudioRecorder = null;
     if (ytAudioButton) {
       ytAudioButton.classList.remove('is-active');
-      ytAudioButton.textContent = '🎙️ 切片听译';
+      ytAudioButton.textContent = '🎙️ 听译';
     }
   }
 
@@ -4487,6 +4718,190 @@
     } else {
       showPageToast('🎬 已导出 .srt 字幕（Mac 若双击拦截，请右键「打开方式 → 文本编辑/IINA」或使用 .txt 导出）', 'success');
     }
+  }
+
+  function updateYoutubePrefetchUI() {
+    if (!ytSidebarEl) return;
+    const { total, translated, remaining } = getYoutubeCueTranslationCounts();
+    const hasTrack = ytCaptionSource === 'track' && total > 0;
+    const pct = total > 0 ? Math.round((translated / total) * 100) : 0;
+
+    const coverage = ytSidebarEl.querySelector('[data-yt-coverage]');
+    if (coverage) coverage.textContent = youtubeCoverageText();
+
+    const trackEl = ytSidebarEl.querySelector('[data-yt-progress-track]');
+    const fillEl = ytSidebarEl.querySelector('[data-yt-progress-fill]');
+    if (trackEl && fillEl) {
+      trackEl.hidden = !hasTrack;
+      fillEl.style.width = `${pct}%`;
+    }
+
+    const prefetchBtn = ytSidebarEl.querySelector('[data-act="prefetch-all"]');
+    if (prefetchBtn) {
+      prefetchBtn.disabled = !hasTrack;
+      prefetchBtn.classList.toggle('is-prefetching', ytFullPrefetchActive);
+      if (!hasTrack) {
+        prefetchBtn.textContent = '⚡ 预译全片';
+      } else if (remaining === 0) {
+        prefetchBtn.textContent = '✓ 已全译';
+      } else if (ytFullPrefetchActive) {
+        prefetchBtn.textContent = `⏹ 停止 ${pct}%`;
+      } else {
+        prefetchBtn.textContent = '⚡ 预译全片';
+      }
+    }
+
+    const promptEl = ytSidebarEl.querySelector('[data-yt-export-prompt]');
+    const promptText = ytSidebarEl.querySelector('[data-yt-export-prompt-text]');
+    const completeBtn = ytSidebarEl.querySelector('[data-export-prompt-act="complete"]');
+    if (promptEl && promptText) {
+      if (ytPendingExportAction) {
+        promptEl.hidden = false;
+        promptText.textContent = `正在补译全片字幕 (${translated}/${total}，${pct}%)，完成后将自动导出…`;
+        if (completeBtn) completeBtn.disabled = true;
+      } else if (!promptEl.hidden && hasTrack && remaining === 0) {
+        promptEl.hidden = true;
+        if (completeBtn) completeBtn.disabled = false;
+      } else if (completeBtn) {
+        completeBtn.disabled = false;
+      }
+    }
+  }
+
+  function toggleYoutubeFullPrefetch() {
+    const { total, remaining } = getYoutubeCueTranslationCounts();
+    if (ytCaptionSource !== 'track' || total === 0) {
+      showPageToast('当前视频尚未加载完整字幕轨道，暂不支持全片预译', 'warn');
+      return;
+    }
+    if (ytFullPrefetchActive) {
+      ytFullPrefetchActive = false;
+      ytPendingExportAction = null;
+      updateYoutubePrefetchUI();
+      showPageToast('已停止后台全片预译，已翻译字幕已保留', 'info');
+      return;
+    }
+    if (remaining === 0) {
+      showPageToast('全片字幕已全部译完，可直接导出整篇文稿', 'success');
+      updateYoutubePrefetchUI();
+      return;
+    }
+    if (!ytDualActive) {
+      ytDualActive = true;
+      updateYoutubeControlButtonUI();
+    }
+    if (ytTranslationStopped) {
+      resetYoutubeTranslationSession();
+    }
+    ytFullPrefetchActive = true;
+    updateYoutubePrefetchUI();
+    scheduleNextYoutubePrefetch();
+    showPageToast(`⚡ 已启动全片预译（剩余 ${remaining} 条，可随时停止）`, 'info');
+  }
+
+  function startYoutubeFullPrefetchAndExport(fmt = 'md', mode = ytExportMode) {
+    const { total, remaining } = getYoutubeCueTranslationCounts();
+    if (ytCaptionSource !== 'track' || total === 0 || remaining === 0 || mode === 'original') {
+      exportYoutubeMarkdownDocument(fmt, mode);
+      return;
+    }
+    if (!ytDualActive) {
+      ytDualActive = true;
+      updateYoutubeControlButtonUI();
+    }
+    if (ytTranslationStopped) {
+      resetYoutubeTranslationSession();
+    }
+    ytFullPrefetchActive = true;
+    ytPendingExportAction = { fmt, mode };
+    updateYoutubePrefetchUI();
+    scheduleNextYoutubePrefetch();
+  }
+
+  function requestYoutubeMarkdownExport(fmt = 'md') {
+    const cues = getYoutubeTimelineCues();
+    if (cues.length === 0) {
+      showPageToast('暂无可导出的字幕数据', 'warn');
+      return;
+    }
+    const mode = ytExportMode;
+    const { total, translated, remaining } = getYoutubeCueTranslationCounts();
+    if (mode !== 'original' && ytCaptionSource === 'track' && remaining > 0) {
+      const promptEl = ytSidebarEl?.querySelector('[data-yt-export-prompt]');
+      const promptText = ytSidebarEl?.querySelector('[data-yt-export-prompt-text]');
+      if (promptEl && promptText) {
+        promptEl.dataset.pendingFmt = fmt;
+        promptEl.dataset.pendingMode = mode;
+        promptText.textContent = `当前仅翻译了 ${translated}/${total} 条字幕，是否先补译剩余内容再导出整篇文稿？`;
+        promptEl.hidden = false;
+        updateYoutubePrefetchUI();
+        return;
+      }
+    }
+    exportYoutubeMarkdownDocument(fmt, mode);
+  }
+
+  function exportYoutubeMarkdownDocument(fmt = 'md', mode = ytExportMode) {
+    const cues = getYoutubeTimelineCues();
+    if (cues.length === 0) {
+      showPageToast('暂无可导出的字幕数据', 'warn');
+      return;
+    }
+    const helper = globalThis.QingJianYoutubeTranscript;
+    if (!helper || typeof helper.buildYoutubeMarkdownDocument !== 'function') {
+      exportYoutubeBilingualSrt(fmt === 'copy-md' ? 'copy' : 'txt');
+      return;
+    }
+    const partial = !ytCues.length || ytCaptionSource === 'audio';
+    const video = document.querySelector('video');
+    const videoId = getCurrentYoutubeVideoId();
+    const channel = ytVideoChannel || readYoutubeChannelFromDom();
+    const durationSeconds = ytVideoDurationSec || (Number.isFinite(video?.duration) ? video.duration : 0);
+    const md = helper.buildYoutubeMarkdownDocument(
+      {
+        title: ytVideoTitle || document.title,
+        videoId,
+        sourceUrl: window.location.href,
+        channel,
+        durationSeconds,
+        sourceLanguage: ytSourceLanguage || 'auto',
+        targetLanguage: settings.targetLang || 'zh-CN',
+        isPartial: partial,
+        partialReason: partial ? youtubeCoverageText() : ''
+      },
+      cues,
+      { mode }
+    );
+
+    if (fmt === 'copy-md') {
+      navigator.clipboard
+        .writeText(md)
+        .then(() => {
+          showPageToast('📋 已复制知识库 Markdown 文稿到剪贴板', 'success');
+        })
+        .catch(() => {
+          showPageToast('复制失败，请使用「导出文稿 (.md)」下载文件', 'warn');
+        });
+      return;
+    }
+
+    const baseName = sanitizeSubtitleBaseName(ytVideoTitle || document.title);
+    const suffix = partial
+      ? '.partial'
+      : mode === 'translation'
+        ? '.zh'
+        : mode === 'original'
+          ? '.orig'
+          : '.bilingual';
+    // Omit UTF-8 BOM so YAML frontmatter parsers (Obsidian / Logseq / gray-matter) match leading `---` cleanly.
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${baseName}${suffix}.md`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 3000);
+    showPageToast('📝 已导出知识库 Markdown 文稿 (.md)，可直接放入 Obsidian / 本地知识库', 'success');
   }
 
   // ============================================================================

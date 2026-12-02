@@ -383,10 +383,63 @@ html[data-ig-style="translation-only"] .ig-trans-node {
   border-color: #ef4444;
 }
 
+.ig-yt-mini-btn.is-prefetching {
+  background: rgba(16, 185, 129, 0.24);
+  border-color: #10b981;
+  color: #a7f3d0;
+}
+
+.ig-yt-mini-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .ig-yt-export-bar {
-  padding: 8px 12px;
-  background: rgba(30, 41, 59, 0.92);
+  padding: 10px 12px;
+  background: rgba(30, 41, 59, 0.94);
   border-bottom: 1px solid rgba(99, 102, 241, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ig-yt-export-bar[hidden] {
+  display: none !important;
+}
+
+.ig-yt-export-modes {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+.ig-yt-mode-pill {
+  flex: 1;
+  padding: 4px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #94a3b8;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.ig-yt-mode-pill:hover {
+  color: #e2e8f0;
+}
+
+.ig-yt-mode-pill.is-active {
+  background: rgba(79, 70, 229, 0.85);
+  color: #ffffff;
+}
+
+.ig-yt-export-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -394,13 +447,16 @@ html[data-ig-style="translation-only"] .ig-trans-node {
   flex-wrap: nowrap;
 }
 
-.ig-yt-export-bar[hidden] {
-  display: none !important;
+.ig-yt-export-row.is-secondary .ig-yt-export-opt {
+  background: rgba(51, 65, 85, 0.55);
+  border-color: rgba(148, 163, 184, 0.24);
+  color: #cbd5e1;
+  font-weight: 500;
 }
 
 .ig-yt-export-opt {
   flex: 1;
-  padding: 5px 6px;
+  padding: 6px 6px;
   font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
@@ -413,10 +469,80 @@ html[data-ig-style="translation-only"] .ig-trans-node {
   transition: all 0.15s ease;
 }
 
-.ig-yt-export-opt:hover {
+.ig-yt-export-opt.is-primary {
   background: #4f46e5;
+  border-color: #6366f1;
+  color: #ffffff;
+}
+
+.ig-yt-export-opt:hover:not(:disabled) {
+  background: #4338ca;
   color: #ffffff;
   border-color: #818cf8;
+}
+
+.ig-yt-export-opt:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.ig-yt-export-prompt {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(251, 191, 36, 0.42);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.ig-yt-export-prompt[hidden] {
+  display: none !important;
+}
+
+.ig-yt-export-prompt-text {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #fde68a;
+}
+
+.ig-yt-export-prompt-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ig-yt-coverage-wrap {
+  padding: 8px 14px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ig-yt-coverage-text {
+  color: #94a3b8;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.ig-yt-progress-track {
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.2);
+  overflow: hidden;
+}
+
+.ig-yt-progress-track[hidden] {
+  display: none !important;
+}
+
+.ig-yt-progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #6366f1, #10b981);
+  transition: width 0.25s ease;
 }
 
 .ig-yt-timeline-search {

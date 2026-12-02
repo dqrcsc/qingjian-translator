@@ -1,6 +1,6 @@
 # Chrome Web Store Listing — 青简 · 津梁 (QingJian) — 双语精读与智译
 
-> Last Updated: 2026-11-15
+> Last Updated: 2026-12-02
 
 ## Store Listing
 
@@ -13,7 +13,7 @@
 **Detailed Description**
 青简 · 津梁 (QingJian) 助您在阅读外文网页、浏览社交媒体推文配图、观看 YouTube 视频以及研读学术论文 PDF 与 EPUB 电子书时获得自然流畅的双语对照阅读体验。
 
-v1.0.27：网页与推文配图的译图按钮改为悬停按需显示，鼠标移出图片区域或滚离图片后自动隐藏，不再常驻遮挡画面或拦截底层图片点击；支持同一容器内多图独立译图与键盘焦点可见，关闭图片翻译开关时自动清理页面译图浮层。延续 v1.0.26 独立 PDF 打印快照、目录与阅读页组联动及 90 秒/8 MiB 字幕预算保护。
+v1.0.28：YouTube 双语字幕新增分级智能预译（播放提前 3 分钟、暂停自动扩展至 10 分钟、支持一键预译全片与进度查看），显著提升观看流畅度；时间轴新增一键导出知识库 Markdown 整篇文稿（含 YAML 元数据、自然段落合并、可点击时间戳及双语/仅译文/仅原文模式，未译完时可一键补译后自动导出）；同时修复新打开 YouTube 视频偶发弹出字幕下载失败并需手动重试的问题。延续 v1.0.27 网页译图悬停按需显示与 v1.0.26 PDF 独立打印快照能力。
 
 核心功能亮点：
 1. 纯粹开放多模型自由接入（自带密钥 BYOK，无内置模型绑定）：支持 Google Gemini、DeepSeek、OpenCode Go、OpenRouter、OpenAI、硅基流动、阿里云百炼、Moonshot Kimi、智谱 GLM 及任意兼容接口。支持一键从接口拉取可用模型或手动输入任意模型 ID，各服务商密钥与模型配置独立保存、一键切换。
@@ -97,6 +97,7 @@ Automatic translation settings can trigger requests without a separate click for
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
+| 1.0.28 | 2026-12-02 | Add tiered YouTube subtitle prefetching (3m playing, 10m paused, one-click full-video prefetch with slow-start concurrency), knowledge-base Markdown transcript export with YAML frontmatter and optional auto-completion, and fix false initial caption-download errors on POT-gated YouTube videos. | GitHub release; Chrome Web Store submission not performed |
 | 1.0.27 | 2026-11-15 | Auto-hide webpage image translation controls when the pointer leaves the image bounds, align per-image controls in shared containers, preserve keyboard focus/loading visibility, and clear image overlays when disabled. | GitHub release; Chrome Web Store submission not performed |
 | 1.0.26 | 2026-11-13 | Isolate print snapshots, preserve unfinished PDF coverage and multilingual labels, validate selection output, bound caption downloads, paginate PDF indexes and synchronize page groups. | GitHub release; Chrome Web Store submission not performed |
 | 1.0.25 | 2026-11-13 | Preserve PDF formulas and complete figure labels, mark partial exports, retain long subtitle tracks, enforce response byte limits and bound right-side PDF reading. | GitHub release; Chrome Web Store submission not performed |

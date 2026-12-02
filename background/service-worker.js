@@ -67,7 +67,7 @@ async function ensureContentScriptAndSendMessage(tabId, message) {
     });
     await chrome.scripting.executeScript({
       target: { tabId },
-      files: ['shared/protocol.js', 'shared/request-client.js', 'content/content-main.js']
+      files: ['shared/protocol.js', 'shared/request-client.js', 'shared/youtube-transcript.js', 'content/content-main.js']
     });
     return await sendMessageToTabSafely(tabId, message);
   } catch {

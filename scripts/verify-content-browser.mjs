@@ -1,6 +1,7 @@
 // Actual manifest-injected content scripts, storage, DOM and background requests.
 // CDP controls only scheduling/decoding boundaries in the extension's isolated world.
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
 import http from 'node:http';
 
 export async function verifyContentBrowser(context, sw) {
@@ -555,6 +556,106 @@ export async function verifyContentBrowser(context, sw) {
     assert.equal(await returning.page.locator('.ig-yt-translation-error').count(), 0);
     assert.match(await returning.page.locator('.ig-yt-line-trans').textContent(), /段落译文/);
     recordCheck('YouTube home → same live video: cancelled busy ownership resets, native captions resume without a cue-track event, and old 401 stays ignored');
+
+    // Tiered paused prefetch (+600s) + full-video completion & Markdown knowledge-base export.
+    await store({ ...subtitleSettings, youtubeShowSidebar: true, maxConcurrency: 2 });
+    subtitleMode = 'ok';
+    const mdFixture = await open('https://www.youtube.com/watch?v=prefetch-md-export', routeCaptions);
+    await setPlayback(mdFixture, true);
+    await mdFixture.page.evaluate(() => {
+      document.title = 'Systems Architecture Deep Dive - YouTube';
+      window.postMessage({
+        source: 'IG_YT_MAIN_BRIDGE',
+        type: 'YT_CUES_LOADED',
+        payload: {
+          videoId: 'prefetch-md-export',
+          videoTitle: 'Systems Architecture Deep Dive',
+          channelName: 'Engineering Weekly',
+          durationSeconds: 780,
+          languageCode: 'en',
+          cues: [
+            { id: 1, start: 0, end: 4, text: 'Welcome to our architecture session.' },
+            { id: 2, start: 4.5, end: 8, text: 'First we analyze tail latency.' },
+            { id: 3, start: 260, end: 265, text: 'Paused prefetch reaches beyond three minutes.' },
+            { id: 4, start: 500, end: 505, text: 'Paused prefetch reaches up to ten minutes.' },
+            { id: 5, start: 720, end: 725, text: 'Full export completes cues past ten minutes.' }
+          ]
+        }
+      }, '*');
+    });
+    await mdFixture.page.locator('.ig-yt-timeline-panel').waitFor({ state: 'visible' });
+    await wait(
+      async () => (await mdFixture.page.locator('[data-yt-coverage]').textContent() || '').includes('已有译文 4 条'),
+      'paused lookahead translates up to 600s window without touching >600s cues'
+    );
+    await mdFixture.page.waitForTimeout(350);
+    assert.match(
+      await mdFixture.page.locator('[data-yt-coverage]').textContent(),
+      /已有译文 4 条/,
+      'cues past 600s stay untranslated until full prefetch is requested'
+    );
+    await mdFixture.page.locator('[data-act="export-srt"]').click();
+    await mdFixture.page.locator('[data-export-fmt="md"]').click();
+    await mdFixture.page.locator('[data-yt-export-prompt]').waitFor({ state: 'visible' });
+    assert.match(await mdFixture.page.locator('[data-yt-export-prompt-text]').textContent(), /4\/5/);
+    const mdDownloadPromise = mdFixture.page.waitForEvent('download');
+    await mdFixture.page.locator('[data-export-prompt-act="complete"]').click();
+    const mdDownload = await mdDownloadPromise;
+    assert.match(mdDownload.suggestedFilename(), /\.bilingual\.md$/);
+    const mdText = await fs.readFile(await mdDownload.path(), 'utf8');
+    assert.match(mdText, /^---\n[\s\S]*title: "Systems Architecture Deep Dive"/);
+    assert.match(mdText, /channel: "Engineering Weekly"/);
+    assert.match(mdText, /duration: "13:00"/);
+    assert.match(mdText, /coverage: "5\/5 \(100%\)"/);
+    assert.match(mdText, /https:\/\/www\.youtube\.com\/watch\?v=prefetch-md-export&t=720s/);
+    assert.match(mdText, /段落译文 5/);
+    assert.match(await mdFixture.page.locator('[data-act="prefetch-all"]').textContent(), /已全译/);
+    recordCheck('YouTube paused lookahead & Markdown export: pause expands prefetch to 600s, export prompt completes remaining cues and downloads full YAML Markdown transcript');
+    await mdFixture.page.close();
+
+    // Opening a video whose initial pot-less /api/timedtext returns HTTP 200 empty must NOT pause translation
+    // or show an error banner; once the player fetches with pot (or cues arrive after a download error), translation proceeds automatically.
+    await store(subtitleSettings);
+    subtitleMode = 'ok';
+    const potFixture = await open('https://www.youtube.com/watch?v=pot-gated-video', async route => {
+      const reqUrl = route.request().url();
+      if (reqUrl.includes('/api/timedtext')) {
+        const hasPot = new URL(reqUrl).searchParams.has('pot');
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: hasPot
+            ? JSON.stringify({ events: [{ tStartMs: 0, dDurationMs: 6000, segs: [{ utf8: 'Tokenized player subtitle line.' }] }] })
+            : ''
+        });
+        return;
+      }
+      await route.fulfill({
+        contentType: 'text/html',
+        body: `<!doctype html><title>POT Gated Video - YouTube</title>
+          <div id="movie_player" class="html5-video-player">
+            <video></video>
+            <div class="ytp-right-controls"></div>
+            <div class="ytp-caption-window-container"><span class="ytp-caption-segment"></span></div>
+          </div>
+          <script>
+            const track = { languageCode: 'en', baseUrl: 'https://www.youtube.com/api/timedtext?v=pot-gated-video&lang=en' };
+            const player = document.getElementById('movie_player');
+            player.getPlayerResponse = () => ({ videoDetails: { videoId: 'pot-gated-video', author: 'Test Channel', lengthSeconds: '120' }, captions: { playerCaptionsTracklistRenderer: { captionTracks: [track] } } });
+            player.getOption = (_, key) => key === 'track' ? track : [track];
+          </script>`
+      });
+    });
+    await setPlayback(potFixture, false);
+    await potFixture.page.waitForTimeout(900);
+    assert.equal(await potFixture.page.locator('.ig-yt-translation-error').count(), 0, 'empty 200 without pot must not show error banner');
+    // Simulate YouTube player fetching captions with its dynamic pot token
+    await potFixture.page.evaluate(() => fetch('https://www.youtube.com/api/timedtext?v=pot-gated-video&lang=en&pot=MlTestToken&fmt=json3').then(r => r.text()));
+    await potFixture.page.locator('.ig-yt-line-trans').filter({ hasText: '段落译文' }).waitFor();
+    assert.equal(await potFixture.page.locator('.ig-yt-translation-error').count(), 0);
+    recordCheck('YouTube POT-gated initial load: empty 200 without pot does not show error or pause translation; tokenized player timedtext auto-loads and translates without manual retry');
+    await potFixture.page.close();
+
     assert.deepEqual(errors, [], 'content-script contexts must have no uncaught exceptions');
     return checks;
   } finally {

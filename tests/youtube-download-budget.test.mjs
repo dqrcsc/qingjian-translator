@@ -72,3 +72,38 @@ test('intercepted copy exceeding budget does not cancel the player response', as
   assert.equal((await playerResponse.text()).length, body.length);
   await tick(); assert.equal(h.loaded().length, 0); assert.match(h.errors()[0].payload.error, /字节预算/);
 });
+
+test('POT-gated empty HTTP 200 without pot defers silently and succeeds once player timedtext with pot arrives', async () => {
+  let calls = 0;
+  const h = harness(async (url) => {
+    calls++;
+    const u = new URL(url);
+    if (!u.searchParams.has('pot')) return new Response('', { status: 200 });
+    return new Response(valid, { status: 200 });
+  });
+  h.extract();
+  await tick(); await tick();
+  assert.equal(calls, 2, 'tries json3 and original fallback once without pot');
+  assert.equal(h.errors().length, 0, 'empty 200 without pot must not raise a fatal banner');
+  assert.equal(h.loaded().length, 0);
+  // Repeated automatic extraction without pot does not spam or raise errors
+  h.extract();
+  await tick();
+  assert.equal(calls, 2);
+  assert.equal(h.errors().length, 0);
+  // Once player issues a tokenized timedtext request with pot, cues load immediately with zero errors
+  await h.window.fetch('https://www.youtube.com/api/timedtext?v=A&lang=zh&pot=token123');
+  await tick(); await tick();
+  assert.equal(h.errors().length, 0);
+  assert.equal(h.loaded().length, 1);
+  assert.equal(h.loaded()[0].payload.cues[0].text, '字幕完整保留。');
+});
+
+test('explicit manual retry on empty response still reports failure', async () => {
+  const h = harness(async () => new Response('', { status: 200 }));
+  h.extract(true);
+  await tick(); await tick();
+  assert.equal(h.loaded().length, 0);
+  assert.equal(h.errors().length, 1);
+  assert.match(h.errors()[0].payload.error, /未返回有效内容/);
+});

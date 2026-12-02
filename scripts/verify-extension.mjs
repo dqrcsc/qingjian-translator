@@ -144,6 +144,7 @@ const jsFiles = [
   'shared/protocol.js',
   'shared/request-client.js',
   'shared/request-budget.js',
+  'shared/youtube-transcript.js',
   'background/request-queue.js',
   'background/cache-db.js',
   'background/gemini-client.js',

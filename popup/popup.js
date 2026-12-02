@@ -384,7 +384,7 @@ toggleTranslateBtn.addEventListener('click', async () => {
       });
       await chrome.scripting.executeScript({
         target: { tabId: activeTab.id },
-        files: ['shared/protocol.js', 'shared/request-client.js', 'content/content-main.js']
+        files: ['shared/protocol.js', 'shared/request-client.js', 'shared/youtube-transcript.js', 'content/content-main.js']
       });
       const res = await chrome.tabs.sendMessage(activeTab.id, {
         type: MESSAGE_TYPES.TOGGLE_PAGE_TRANSLATION
